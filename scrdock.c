@@ -627,6 +627,18 @@ static bool build_scrcpy_cmd(wchar_t *cmd, size_t cch, const wchar_t *serial)
     return pinned_mod;
 }
 
+struct RotationGuard {
+    wchar_t adb[MAX_PATH];
+    wchar_t serial[128];
+    unsigned user;
+    int angle;
+    DWORD pid;
+    HANDLE process;
+};
+
+static bool rotation_snapshot(struct RotationGuard *guard, const wchar_t *serial);
+static void rotation_watch(const struct RotationGuard *guard, const PROCESS_INFORMATION *pi);
+
 /* Launch a new scrcpy session for `serial`.
  * activate=true: the session becomes the toolbar-controlled one (fields in
  * g.*, hooks installed, hunting started). activate=false: it runs in the
@@ -674,6 +686,8 @@ static bool launch_scrcpy_ex(const wchar_t *serial, bool activate)
 
     bool pinned_mod = build_scrcpy_cmd(cmd, 1400, serial);
     dir_of(g.scrcpyPath, dir, MAX_PATH);
+    struct RotationGuard rotation;
+    bool preserve_rotation = rotation_snapshot(&rotation, serial);
 
     /* Commit the active-session switch only after CreateProcess succeeds. */
     SECURITY_ATTRIBUTES sa;
@@ -705,6 +719,7 @@ static bool launch_scrcpy_ex(const wchar_t *serial, bool activate)
     }
     CloseHandle(pi.hThread);
     if (wr) CloseHandle(wr);
+    if (preserve_rotation) rotation_watch(&rotation, &pi);
 
     if (activate) {
         KillTimer(g.hwnd, TIMER_RECONN);
@@ -922,7 +937,7 @@ static void adb_spawn(const wchar_t *tail_fmt, ...)
 }
 
 /* Run a command to completion, capturing stdout into a temp file, then
- * reading it back. Worker threads only (it waits). */
+ * reading it back. Callers on the UI thread must use a short deadline. */
 static bool capture_sync_cancel(const wchar_t *cmdline, char *out, DWORD cb_out,
                                 DWORD timeout_ms, DWORD *exit_code, HANDLE stop)
 {
@@ -1000,6 +1015,110 @@ static bool capture_sync(const wchar_t *cmdline, char *out, DWORD cb_out,
                          DWORD timeout_ms, DWORD *exit_code)
 {
     return capture_sync_cancel(cmdline, out, cb_out, timeout_ms, exit_code, NULL);
+}
+
+static bool rotation_adb(const struct RotationGuard *guard, const wchar_t *script,
+                         char *out, DWORD size)
+{
+    wchar_t cmd[1024];
+    DWORD code;
+    return swprintf(cmd, _countof(cmd), L"\"%s\" -s \"%s\" shell \"%s\"",
+                    guard->adb, guard->serial, script) > 0
+           && capture_sync_cancel(cmd, out, size, 900, &code, guard->process)
+           && code == 0;
+}
+
+static bool rotation_snapshot(struct RotationGuard *guard, const wchar_t *serial)
+{
+    /* An explicit TCP/IP destination can select a different device. */
+    if (!g.adbOk || !serial[0] || wcspbrk(serial, L" \t\r\n\"\\")
+            || wcsstr(g.cfg.scrcpy_args, L"--tcpip=")) {
+        return false;
+    }
+    ZeroMemory(guard, sizeof(*guard));
+    wcscpy_s(guard->adb, _countof(guard->adb), g.adbPath);
+    wcscpy_s(guard->serial, _countof(guard->serial), serial);
+    /* One bounded read must finish before scrcpy can create its display. */
+    char out[128], version[32], angle[16], mode, extra;
+    if (!rotation_adb(guard, L"getprop ro.mi.os.version.name; "
+                            L"u=$(am get-current-user); echo $u; "
+                            L"settings --user $u get system accelerometer_rotation; "
+                            L"settings --user $u get system user_rotation", out, sizeof(out))
+            || sscanf_s(out, "%31s %u %c %15s %c", version, (unsigned) sizeof(version),
+                        &guard->user, &mode, 1u, angle, (unsigned) sizeof(angle), &extra, 1u) != 4
+            || strncmp(version, "OS", 2) != 0 || mode != '0') {
+        return false;
+    }
+    if (strcmp(angle, "null") == 0) {
+        guard->angle = -1;
+    } else if (angle[0] >= '0' && angle[0] <= '3' && !angle[1]) {
+        guard->angle = angle[0] - '0';
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool rotation_restore(const struct RotationGuard *guard)
+{
+    wchar_t script[512];
+    char out[64];
+    int n = swprintf(script, _countof(script),
+                    L"u=%u; [ x$(am get-current-user) = x$u ] && "
+                    L"[ x$(settings --user $u get system accelerometer_rotation) = x1 ] || exit 0; ",
+                    guard->user);
+    if (guard->angle >= 0) {
+        cmd_catf(script, _countof(script), &n,
+                 L"settings --user $u put system user_rotation %d && "
+                 L"[ x$(settings --user $u get system user_rotation) = x%d ] && ",
+                 guard->angle, guard->angle);
+    }
+    cmd_catf(script, _countof(script), &n,
+             L"settings --user $u put system accelerometer_rotation 0 && "
+             L"[ x$(settings --user $u get system accelerometer_rotation) = x0 ] && echo restored");
+    return rotation_adb(guard, script, out, sizeof(out))
+           && (strcmp(out, "restored\n") == 0 || strcmp(out, "restored\r\n") == 0);
+}
+
+static unsigned __stdcall rotation_thread(void *arg)
+{
+    struct RotationGuard *guard = arg;
+    ULONGLONG deadline = GetTickCount64() + 20000;
+    /* SDL creates the window early and shows it on the first video frame. */
+    while (WaitForSingleObject(guard->process, 0) == WAIT_TIMEOUT) {
+        HWND window = find_scrcpy_window(guard->pid);
+        if (window && IsWindowVisible(window)) {
+            /* Allow for a delayed settings update, then leave user changes alone. */
+            for (int attempt = 0; attempt < 4; attempt++) {
+                if (rotation_restore(guard)
+                        || WaitForSingleObject(guard->process, 350) != WAIT_TIMEOUT) break;
+            }
+            break;
+        }
+        if (GetTickCount64() >= deadline
+                || WaitForSingleObject(guard->process, 100) != WAIT_TIMEOUT) break;
+    }
+    CloseHandle(guard->process);
+    free(guard);
+    return 0;
+}
+
+static void rotation_watch(const struct RotationGuard *guard, const PROCESS_INFORMATION *pi)
+{
+    struct RotationGuard *work = malloc(sizeof(*work));
+    if (!work) return;
+    *work = *guard;
+    work->pid = pi->dwProcessId;
+    HANDLE self = GetCurrentProcess();
+    if (DuplicateHandle(self, pi->hProcess, self, &work->process, SYNCHRONIZE, FALSE, 0)) {
+        uintptr_t thread = _beginthreadex(NULL, 0, rotation_thread, work, 0, NULL);
+        if (thread) {
+            CloseHandle((HANDLE) thread);
+            return;
+        }
+        CloseHandle(work->process);
+    }
+    free(work);
 }
 
 /* Redirect the command's stdout straight into path (raw handle: no CRT

@@ -15,6 +15,10 @@ static wchar_t last_command[2048];
 static DWORD process_exit_code;
 static const char *capture_output;
 static HANDLE inherited_output;
+static int rotation_window_checks;
+static int launches_before_first_frame;
+static const HWND rotation_window = (HWND)(INT_PTR)1;
+static DWORD rotation_window_pid;
 
 static BOOL WINAPI fake_exit_code(HANDLE process, LPDWORD code)
 { (void) process; *code = process_exit_code; return TRUE; }
@@ -45,6 +49,7 @@ static BOOL WINAPI fake_create_process(LPCWSTR app, LPWSTR cmd,
         DWORD written;
         if (!WriteFile(si->hStdOutput, capture_output, (DWORD) strlen(capture_output), &written, NULL)) return FALSE;
         /* Keep a second writer handle alive like an unrelated concurrent child. */
+        if (inherited_output) CloseHandle(inherited_output);
         if (!DuplicateHandle(GetCurrentProcess(), si->hStdOutput, GetCurrentProcess(),
                              &inherited_output, 0, FALSE, DUPLICATE_SAME_ACCESS)) return FALSE;
     }
@@ -64,6 +69,31 @@ static BOOL WINAPI fake_invalidate(HWND h, const RECT *r, BOOL erase)
 static BOOL WINAPI fake_is_window(HWND h) { return h != NULL; }
 static BOOL WINAPI fake_show(HWND h, int cmd) { (void) h; (void) cmd; return TRUE; }
 static BOOL WINAPI fake_foreground(HWND h) { (void) h; return TRUE; }
+static BOOL WINAPI fake_enum_windows(WNDENUMPROC callback, LPARAM data)
+{
+    return !rotation_window_pid || callback(rotation_window, data);
+}
+static DWORD WINAPI fake_window_pid(HWND h, LPDWORD pid)
+{
+    if (h != rotation_window || !rotation_window_pid) return GetWindowThreadProcessId(h, pid);
+    if (pid) *pid = rotation_window_pid;
+    return 1;
+}
+static int WINAPI fake_class_name(HWND h, LPWSTR cls, int size)
+{
+    if (h != rotation_window || !rotation_window_pid) return GetClassNameW(h, cls, size);
+    wcscpy_s(cls, (size_t)size, L"SDL_app");
+    return 7;
+}
+static BOOL WINAPI fake_window_visible(HWND h)
+{
+    if (h != rotation_window || !rotation_window_pid) return IsWindowVisible(h);
+    if (++rotation_window_checks == 1) {
+        launches_before_first_frame = launches;
+        return FALSE;
+    }
+    return TRUE;
+}
 static HWINEVENTHOOK WINAPI fake_hook(DWORD first, DWORD last, HMODULE module,
     WINEVENTPROC cb, DWORD pid, DWORD tid, DWORD flags)
 {
@@ -79,6 +109,10 @@ static HWINEVENTHOOK WINAPI fake_hook(DWORD first, DWORD last, HMODULE module,
 #define PostMessageW fake_post
 #define InvalidateRect fake_invalidate
 #define IsWindow fake_is_window
+#define EnumWindows fake_enum_windows
+#define GetWindowThreadProcessId fake_window_pid
+#define GetClassNameW fake_class_name
+#define IsWindowVisible fake_window_visible
 #define ShowWindow fake_show
 #define SetForegroundWindow fake_foreground
 #define SetWinEventHook fake_hook
@@ -93,6 +127,8 @@ static void reset_state(void)
     if (inherited_output) CloseHandle(inherited_output);
     inherited_output = NULL;
     capture_output = NULL;
+    rotation_window_pid = 0;
+    rotation_window_checks = launches_before_first_frame = 0;
     if (g.hProc) CloseHandle(g.hProc);
     if (g.hErr) CloseHandle(g.hErr);
     free(g.devList);
@@ -408,6 +444,60 @@ static void test_connection_classification(void)
     puts("CLASSIFICATION USB=USB TCP=NETWORK MDNS=NETWORK MDNS2=NETWORK EMULATOR=EMULATOR");
 }
 
+static void test_rotation_guard(void)
+{
+    reset_state();
+    struct RotationGuard guard;
+    CHECK(!rotation_snapshot(&guard, L"USB-A"));
+    CHECK(launches == 0);
+    g.adbOk = true;
+    wcscpy_s(g.adbPath, MAX_PATH, L"fake-adb.exe");
+    capture_output = "\r\n0\r\n0\r\n1\r\n"; /* no HyperOS property */
+    CHECK(!rotation_snapshot(&guard, L"USB-A"));
+    capture_output = "OS2.0\r\n0\r\n1\r\n1\r\n"; /* already auto-rotating */
+    CHECK(!rotation_snapshot(&guard, L"USB-A"));
+    capture_output = "OS2.0\r\n0\r\nnull\r\n1\r\n"; /* setting unavailable */
+    CHECK(!rotation_snapshot(&guard, L"USB-A"));
+    capture_output = "OS2.0\r\n10\r\n0\r\n1\r\n";
+    process_exit_code = 1;
+    CHECK(!rotation_snapshot(&guard, L"USB-A"));
+    process_exit_code = 0;
+    CHECK(rotation_snapshot(&guard, L"USB-A"));
+    CHECK(guard.user == 10 && guard.angle == 1);
+    CHECK(wcsstr(last_command, L"-s \"USB-A\"") != NULL);
+    CHECK(wcsstr(last_command, L"put system") == NULL);
+
+    wcscpy_s(g.serial, _countof(g.serial), L"USB-B"); /* toolbar switched */
+    capture_output = ""; /* HyperOS left the lock alone */
+    CHECK(!rotation_restore(&guard));
+    capture_output = "restored\r\n"; /* HyperOS flipped auto-rotate on */
+    CHECK(rotation_restore(&guard));
+    CHECK(wcsstr(last_command, L"-s \"USB-A\"") != NULL);
+    CHECK(wcsstr(last_command, L"u=10; [ x$(am get-current-user) = x$u ]") != NULL);
+    const wchar_t *read = wcsstr(last_command, L"get system accelerometer_rotation) = x1");
+    const wchar_t *angle = wcsstr(last_command, L"put system user_rotation 1");
+    const wchar_t *lock = wcsstr(last_command, L"put system accelerometer_rotation 0");
+    CHECK(read && angle && lock && read < angle && angle < lock);
+
+    guard.process = CreateEventW(NULL, TRUE, TRUE, NULL);
+    CHECK(guard.process != NULL);
+    int before = launches;
+    CHECK(!rotation_restore(&guard));
+    CHECK(launches == before);
+    CloseHandle(guard.process);
+
+    struct RotationGuard *worker = malloc(sizeof(*worker));
+    CHECK(worker != NULL);
+    *worker = guard;
+    worker->process = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(worker->process != NULL);
+    worker->pid = rotation_window_pid = 1234;
+    rotation_thread(worker);
+    CHECK(rotation_window_checks == 2 && launches_before_first_frame == before);
+    CHECK(launches == before + 1);
+    puts("PASS HyperOS rotation: locked snapshot, restore on settings flip, fixed device/user and exit cancellation");
+}
+
 int main(void)
 {
     test_attachment();
@@ -422,6 +512,7 @@ int main(void)
     test_wireless_address();
     test_device_capture();
     test_connection_classification();
+    test_rotation_guard();
     reset_state();
     puts("PASS all session regression tests");
     return 0;
